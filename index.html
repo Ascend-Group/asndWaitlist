@@ -1599,6 +1599,7 @@ your Growth?" data-framer-component-type="RichTextContainer" style="justify-cont
         wrapper.style.position = 'relative';
         select = document.createElement('select');
         select.className = 'framer-form-input asnd-role-select';
+        select.name = 'Role';
         select.innerHTML = '<option value="Creator">Creator</option><option value="Brand">Brand</option><option value="Agency">Agency</option>';
         select.style.cssText = 'position: absolute; inset: 0; width: 100%; height: 100%; z-index: 10; cursor: pointer;';
 
@@ -1609,10 +1610,13 @@ your Growth?" data-framer-component-type="RichTextContainer" style="justify-cont
 
         if (input) {
           input.value = select.value;
-          input.setAttribute('name', 'Role');
+          input.type = 'text';
+          input.removeAttribute('name');
+          input.removeAttribute('required');
           input.style.opacity = '0';
           input.style.pointerEvents = 'none';
           input.setAttribute('tabindex', '-1');
+          input.setAttribute('aria-hidden', 'true');
         }
 
         select.addEventListener('change', () => {
@@ -1625,6 +1629,9 @@ your Growth?" data-framer-component-type="RichTextContainer" style="justify-cont
 
         wrapper.appendChild(select);
       }
+
+      select.required = true;
+      select.setAttribute('aria-required', 'true');
     });
 
     ensurePhoneCountryPicker();
@@ -1698,15 +1705,22 @@ your Growth?" data-framer-component-type="RichTextContainer" style="justify-cont
       if (!hint && container) {
         hint = document.createElement('span');
         hint.className = 'asnd-error-hint';
+        hint.id = 'asnd-' + fieldName.toLowerCase() + '-error';
         container.appendChild(hint);
       }
-      if (hint) hint.textContent = msg;
+      if (hint) {
+        hint.textContent = msg;
+        input.setAttribute('aria-invalid', 'true');
+        input.setAttribute('aria-describedby', hint.id);
+      }
       return false;
     }
 
     function clearError() {
       if (wrapper) wrapper.classList.remove('asnd-input-error');
       if (hint) hint.remove();
+      input.removeAttribute('aria-invalid');
+      input.removeAttribute('aria-describedby');
       return true;
     }
 
@@ -1773,6 +1787,9 @@ your Growth?" data-framer-component-type="RichTextContainer" style="justify-cont
 
     if (!isNameValid || !isEmailValid || !isPhoneValid || !isLinkValid) {
       showToast('Please check the highlighted fields.');
+      [nameInput, emailInput, phoneInput, linkInput]
+        .find(input => input?.getAttribute('aria-invalid') === 'true')
+        ?.focus();
       return;
     }
 
@@ -1825,9 +1842,9 @@ your Growth?" data-framer-component-type="RichTextContainer" style="justify-cont
         })
       });
 
-      const data = await res.json().catch(() => ({ ok: true }));
+      const data = await res.json();
 
-      if (res.ok || data.ok) {
+      if (res.ok && data.ok === true) {
         if (submitBtn) {
           submitBtn.classList.remove('asnd-btn-submitting');
           submitBtn.classList.add('asnd-btn-success');
@@ -1837,10 +1854,17 @@ your Growth?" data-framer-component-type="RichTextContainer" style="justify-cont
 
         setTimeout(() => {
           form.reset();
-          if (phoneInput) phoneInput.value = '';
           form.querySelectorAll('.asnd-input-error').forEach(w => w.classList.remove('asnd-input-error'));
           form.querySelectorAll('.asnd-error-hint').forEach(h => h.remove());
-          if (roleSelect) roleSelect.value = 'Creator';
+          form.querySelectorAll('input:not(.asnd-country-search), textarea').forEach(input => {
+            input.value = '';
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            input.dispatchEvent(new Event('change', { bubbles: true }));
+          });
+          if (roleSelect) {
+            roleSelect.value = 'Creator';
+            roleSelect.dispatchEvent(new Event('change', { bubbles: true }));
+          }
         }, 1500);
 
         setTimeout(() => {
@@ -1915,6 +1939,9 @@ your Growth?" data-framer-component-type="RichTextContainer" style="justify-cont
       inputs.forEach(input => {
         if (input.dataset.asndValidationWired) return;
         input.dataset.asndValidationWired = 'true';
+        if (input.name === 'Name' || input.name === 'Email') {
+          input.setAttribute('aria-required', 'true');
+        }
         input.addEventListener('input', () => {
           if (input.value && input.value.trim().length > 0) {
             input.classList.remove('framer-form-input-empty');
