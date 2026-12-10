@@ -1,8 +1,10 @@
 /**
  * ASND Waitlist — Google Apps Script Backend
  *
- * Appends signups to your exact Google Sheet:
- * https://docs.google.com/spreadsheets/d/1v2C0wsKV0bdCR31XeVSRb35TU7UaDO-hLMRPH4UM7ws/edit
+ * Appends signups to the ASND waitlist Google Sheet.
+ *
+ * Every value is checked and made inert before it reaches the Sheet:
+ * a cell that starts with = + - @ is stored as plain text, never as a formula.
  *
  * Styled with ASND brand colors (#012F4F), bold white typography,
  * frozen headers, and auto-sized column widths.
@@ -23,52 +25,123 @@ var HEADERS = [
   'Source'
 ];
 
+var ROLES = { creator: 'Creator', brand: 'Brand', agency: 'Agency' };
+var MAX_LEN = { name: 80, email: 254, phone: 32, link: 300, message: 1000, source: 60 };
+var EMAIL_RE = /^[^\s@<>()"',;:]+@[^\s@<>()"',;:]+\.[A-Za-z]{2,}$/;
+var PER_MINUTE_LIMIT = 30;     // signups accepted per minute, across everyone
+var PER_EMAIL_COOLDOWN = 600;  // seconds before the same email is processed again
+var DEFAULT_TOKEN = 'asnd-waitlist'; // public deterrent only; matches the site
+
 function doPost(e) {
   try {
-    var body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
-    var email = String(body.email || '').trim();
-    if (!email) return json({ ok: false, error: 'email_required' });
+    var raw = (e && e.postData && e.postData.contents) || '';
+    if (raw.length > 8000) return json({ ok: false, error: 'invalid' });
 
-    var sheet = getSheet();
+    var body;
+    try { body = JSON.parse(raw || '{}'); } catch (err) { return json({ ok: false, error: 'invalid' }); }
+    if (!body || typeof body !== 'object') return json({ ok: false, error: 'invalid' });
 
-    // Dedupe by email (case-insensitive) — returns duplicate: true so repeat signups don't clutter the sheet
-    if (emailExists(sheet, email)) {
-      return json({ ok: true, duplicate: true });
+    // Shared token. It ships in the page, so it only stops casual scripted posts.
+    var expected = PropertiesService.getScriptProperties().getProperty('TOKEN') || DEFAULT_TOKEN;
+    if (String(body.token || '') !== expected) return json({ ok: false, error: 'invalid' });
+
+    // Honeypot: a hidden field people never fill. Pretend success so bots move on.
+    if (clean(body.company, 200) || clean(body.website, 200)) return json({ ok: true });
+
+    var email = clean(body.email, MAX_LEN.email).toLowerCase();
+    if (!EMAIL_RE.test(email)) return json({ ok: false, error: 'email_invalid' });
+
+    var roleKey = clean(body.role, 20).toLowerCase();
+    var role = ROLES[roleKey];
+    if (!role) return json({ ok: false, error: 'role_invalid' });
+
+    var firstName = clean(body.first_name, MAX_LEN.name);
+    var lastName = clean(body.last_name, MAX_LEN.name);
+    if (!firstName) return json({ ok: false, error: 'name_required' });
+
+    var phone = cleanPhone(body.phone_number || body.whatsapp || body.phone);
+    var link = clean(body.instagram || body.link, MAX_LEN.link).replace(/^@+/, '');
+    var message = clean(body.message, MAX_LEN.message);
+    var source = clean(body.source, MAX_LEN.source) || 'Website Waitlist';
+
+    // Rate limits. Apps Script can't see the sender's IP, so the cap is global,
+    // plus a cooldown per email address.
+    var cache = CacheService.getScriptCache();
+    var emailKey = 'e:' + Utilities.base64EncodeWebSafe(
+      Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, email));
+    if (cache.get(emailKey)) return json({ ok: true, duplicate: true });
+
+    var lock = LockService.getScriptLock();
+    if (!lock.tryLock(10000)) return json({ ok: false, error: 'busy' });
+    try {
+      var minuteKey = 'm:' + Math.floor(Date.now() / 60000);
+      var count = Number(cache.get(minuteKey) || 0);
+      if (count >= PER_MINUTE_LIMIT) return json({ ok: false, error: 'busy' });
+      cache.put(minuteKey, String(count + 1), 120);
+
+      var sheet = getSheet();
+      if (emailExists(sheet, email)) {
+        cache.put(emailKey, '1', PER_EMAIL_COOLDOWN);
+        return json({ ok: true, duplicate: true });
+      }
+
+      sheet.appendRow([
+        Utilities.formatDate(new Date(), Session.getScriptTimeZone() || 'GMT', 'yyyy-MM-dd HH:mm:ss'),
+        role,
+        safe(firstName),
+        safe(lastName),
+        safe(email),
+        safe(phone),
+        safe(link),
+        safe(message),
+        safe(source)
+      ]);
+      cache.put(emailKey, '1', PER_EMAIL_COOLDOWN);
+
+      var newRow = sheet.getLastRow();
+      sheet.setRowHeight(newRow, 34);
+      var rowRange = sheet.getRange(newRow, 1, 1, HEADERS.length);
+      rowRange.setVerticalAlignment('middle');
+      rowRange.setFontFamily('Inter');
+      rowRange.setFontSize(10);
+    } finally {
+      lock.releaseLock();
     }
-
-    // Append new signup row
-    sheet.appendRow([
-      formatDate(body.submitted_at),
-      formatRole(body.role),
-      String(body.first_name || '').trim(),
-      String(body.last_name || '').trim(),
-      email,
-      formatPhone(body),
-      String(body.instagram || body.link || '').replace(/^@+/, '').trim(),
-      String(body.message || '').trim(),
-      String(body.source || 'Website Waitlist')
-    ]);
-
-    // Format new row (comfortable row height, vertical middle)
-    var newRow = sheet.getLastRow();
-    sheet.setRowHeight(newRow, 34);
-    var rowRange = sheet.getRange(newRow, 1, 1, HEADERS.length);
-    rowRange.setVerticalAlignment('middle');
-    rowRange.setFontFamily('Inter');
-    rowRange.setFontSize(10);
-    sheet.getRange(newRow, 6).setNumberFormat('@');
 
     return json({ ok: true, action: 'added' });
   } catch (err) {
-    return json({ ok: false, error: String(err) });
+    // Details go to the script's own log (Executions), never to the visitor.
+    console.error('waitlist doPost failed: ' + (err && err.stack ? err.stack : err));
+    return json({ ok: false, error: 'server_error' });
   }
 }
 
-// Health check and header formatter on GET
+// Strip control and text-direction characters, collapse whitespace, cap length.
+function clean(v, max) {
+  var s = String(v == null ? '' : v);
+  s = s.replace(/[\u0000-\u001F\u007F​-‏‪-‮⁦-⁩﻿]/g, ' ');
+  s = s.replace(/\s+/g, ' ').trim();
+  if (s.length > max) s = s.slice(0, max);
+  return s;
+}
+
+// A cell starting with one of these is read by Sheets/Excel as a formula.
+// The leading apostrophe makes Sheets store it as plain text and is not shown.
+function safe(v) {
+  var s = String(v == null ? '' : v);
+  return /^[=+\-@]/.test(s) ? "'" + s : s;
+}
+
+function cleanPhone(v) {
+  var s = clean(v, MAX_LEN.phone).replace(/^'+/, '');
+  if (!s) return '';
+  if (!/^\+?[0-9 ()\-.]{4,}$/.test(s)) return '';
+  return s;
+}
+
+// Health check on GET. Reveals nothing about the Sheet and changes nothing.
 function doGet() {
-  var sheet = getSheet();
-  formatSheetHeader(sheet);
-  return json({ ok: true, service: 'asnd-waitlist', spreadsheet_id: SPREADSHEET_ID });
+  return json({ ok: true, service: 'asnd-waitlist' });
 }
 
 function getSheet() {
@@ -156,36 +229,6 @@ function emailExists(sheet, email) {
     if (String(values[i][0]).trim().toLowerCase() === needle) return true;
   }
   return false;
-}
-
-function formatDate(isoString) {
-  if (!isoString) return new Date().toLocaleString();
-  try {
-    var d = new Date(isoString);
-    if (isNaN(d.getTime())) return new Date().toLocaleString();
-    return Utilities.formatDate(d, Session.getScriptTimeZone() || 'GMT', 'yyyy-MM-dd HH:mm:ss');
-  } catch(e) {
-    return isoString;
-  }
-}
-
-function formatRole(role) {
-  if (!role) return 'Creator';
-  var r = String(role).trim().toLowerCase();
-  if (r === 'creator') return 'Creator';
-  if (r === 'brand') return 'Brand';
-  if (r === 'agency') return 'Agency';
-  return role.charAt(0).toUpperCase() + role.slice(1);
-}
-
-function formatPhone(body) {
-  var p = String(body.whatsapp || body.phone || body.phone_number || '').trim();
-  if (!p) return '';
-  // If already starts with apostrophe, keep it
-  if (p.charAt(0) === "'") return p;
-  // If starts with +, prepend apostrophe so Google Sheets treats it as plain text and not a formula
-  if (p.charAt(0) === '+') return "'" + p;
-  return p;
 }
 
 function json(obj) {
